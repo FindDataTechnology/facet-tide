@@ -1,0 +1,47 @@
+{
+  "name": "@finddatatechnology/facet-tide",
+  "version": "0.1.0",
+  "description": "Spec-driven coding orchestration on facet — turn OpenSpec changes into gated, agent-executed waves.",
+  "type": "module",
+  "bin": {
+    "tide": "scripts/tide.mjs"
+  },
+  "files": [
+    "scripts/",
+    "server/",
+    "lib/",
+    "agent-runner/",
+    "facet/",
+    "packages/",
+    "paths.js",
+    "README.md",
+    "README.zh-CN.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.0.0"
+  },
+  "peerDependencies": {
+    "@finddatatechnology/facet": ">=0.5.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/FindDataTechnology/facet-tide.git"
+  },
+  "keywords": [
+    "openspec",
+    "ai-agent",
+    "acp",
+    "orchestration",
+    "coding",
+    "gate",
+    "facet"
+  ]
+}

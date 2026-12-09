@@ -1,0 +1,755 @@
+// ── AcpHarnessAdapter (add-harness-adapter D3/D4) ────────────────────────────
+//
+// Drives ANY ACP-speaking agent binary (Agent Client Protocol over stdio) as a
+// harness: the second implementation of the adapter contract, and the seam
+// that makes 萬星's serving substrate harness-independent (dsh today,
+// claude-code-acp / codex-acp next — both npm-published stdio ACP agents).
+//
+// The wire is hand-rolled newline-delimited JSON-RPC — the same shape the
+// contracts suite's mini client and the fake agent use — deliberately NOT the
+// @agentclientprotocol/sdk package: that SDK sits in the dsh tree as a
+// transitive dependency, and making it a direct production dependency would
+// put a second version-discipline surface into the runner image. Contract ⑰
+// pins this mapping against a local fake agent, so drift is caught by the
+// suite, not by an outage.
+//
+// Mapping (design D4):
+//   start        → spawn + `initialize` handshake
+//   session      → lazy `session/new {cwd (absolute), mcpServers: {}}` per context
+//   model        → `session/set_config_option {configId:"model", value: JSON.stringify([provider,model])}`
+//   turn         → `session/prompt` → settle on the response's stopReason
+//   onDelta      → `session/update` → agent_message_chunk content deltas
+//   usage        → billing tokens: `session/prompt` response `usage` when present,
+//                  else the last `agent_message_chunk._meta.usage` carried on
+//                  `session/update` (qwen bridge shape). `usage_update` stays a
+//                  context-window signal, never billing tokens.
+//   cancel       → `session/cancel` notification + the prompt's `cancelled` stopReason
+//   stop         → close stdin → SIGTERM → SIGKILL ladder
+//   resume       → `session/resume` when the agent advertises loadSession;
+//                  otherwise the context starts a fresh session (never mixed)
+//
+// Error families stay uniform with the dsh path so metering/billing semantics
+// are harness-independent: an empty turn settles -32005, a runtime that cannot
+// start fails the spawn (-32004 at the manager layer), a cancelled turn
+// settles -32001 through the manager's budget path.
+
+import { spawn } from "node:child_process";
+import { createInterface } from "node:readline";
+import { isAbsolute, join, dirname } from "node:path";
+import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
+import { unsupportedCapability } from "./adapter.js";
+import { normalizePermissionRequest } from "../acp-permission-policy.js";
+
+const HANDSHAKE_TIMEOUT_MS = 30_000;
+const STOP_GRACE_MS = 3_000;
+
+// Text of one ACP tool-call content list, in either shape seen on the wire
+// (fix-memory-capture-p0 4.1, verified against the vendored dsh-acp bridge):
+// the bridge wraps every block — content: [{type:"content", content:<block>}] —
+// while spec-native agents (claude-code-acp) emit the blocks directly.
+function acpToolText(content) {
+  if (!Array.isArray(content)) return "";
+  const out = [];
+  for (const b of content) {
+    const inner = b?.type === "content" && b?.content && typeof b.content === "object" ? b.content : b;
+    if (inner?.type === "text" && typeof inner.text === "string") out.push(inner.text);
+  }
+  return out.join("");
+}
+
+// The session/update kinds this adapter consumes or knowingly ignores (tide-
+// turn-convergence 3.1). The wire is additive by design — a newer agent may
+// emit a kind nobody here has heard of (thinking_tokens, session_info_update,
+// …), and that is not a turn failure, not a log line, and not a reason to
+// stall: the update is counted and skipped. The set exists so "unknown" is an
+// explicit decision rather than a silent fall-through in the collector.
+const KNOWN_SESSION_UPDATES = new Set([
+  "user_message_chunk",
+  "agent_message_chunk",
+  "agent_thought_chunk",
+  "tool_call",
+  "tool_call_update",
+  "plan",
+  "available_commands_update",
+  "current_mode_update",
+  "config_option_update",
+  "session_info_update",
+  "usage_update",
+]);
+
+// agent 进程自身对「未知 stream-json 子类型」的告警一行（claude-code-acp 的
+// `unreachable()` 形状，`@zed-industries/claude-code-acp/dist/utils.js:81`）：
+//   Unexpected case: {"type":"system","subtype":"thinking_tokens",...}
+// `thinking_tokens` 是 SDK 的元数据消息，桥接器记一行后**继续跑**；把它按
+// 行转发等于让适配器把别人的缺陷放大成日志洪水。只认 system 消息这一类已知
+// 良性噪声，其余 stderr 原样转发——真实错误不静默。返回 { kind } 或 null。
+export function acpStderrNoise(line) {
+  const text = String(line ?? "");
+  const pivot = "Unexpected case: ";
+  const at = text.indexOf(pivot);
+  if (at < 0) return null;
+  const payload = text.slice(at + pivot.length).trim();
+  if (!payload.startsWith("{")) return null;
+  let msg;
+  try {
+    msg = JSON.parse(payload);
+  } catch {
+    return null;
+  }
+  if (!msg || typeof msg !== "object" || Array.isArray(msg)) return null;
+  if (msg.type === "system") return { kind: `system.${msg.subtype ?? "unknown"}` };
+  return null;
+}
+
+// One ACP session/update (tool_call | tool_call_update) → the adapter's
+// normalized memory-event shape (fix-memory-capture-p0 D2). Exported so the
+// collector tests exercise the exact mapping the turn path uses. `toolNames`
+// is the turn-local toolCallId→title map — result updates carry no tool name.
+// Returns null for other update kinds. Only terminal results (completed /
+// failed) map; "pending"/"in_progress" statuses are not observations.
+export function acpToolEvent(update, toolNames) {
+  if (update?.sessionUpdate === "tool_call") {
+    const callId = update.toolCallId ?? null;
+    const name = update.title ?? update.kind ?? null;
+    if (callId && name && toolNames) toolNames.set(callId, name);
+    return { type: "tool_call", callId, toolName: name, args: update.rawInput ?? null };
+  }
+  if (update?.sessionUpdate === "tool_call_update" &&
+      (update.status === "completed" || update.status === "failed")) {
+    let text = acpToolText(update.content);
+    if (!text && update.rawOutput != null) {
+      text = typeof update.rawOutput === "string" ? update.rawOutput : (() => {
+        try { return JSON.stringify(update.rawOutput); } catch { return String(update.rawOutput); }
+      })();
+    }
+    return {
+      type: "tool_result",
+      callId: update.toolCallId ?? null,
+      toolName: (toolNames?.get(update.toolCallId)) ?? null,
+      resultText: text,
+      isError: update.status === "failed",
+    };
+  }
+  return null;
+}
+
+// `session/new` `_meta`: the host-side knobs a claude-backed ACP agent reads.
+//   claudeCode.options.model → the BOOT model (without it the SDK boots on its
+//     built-in default, which a gateway-backed account cannot resolve — live
+//     E2E finding, 2026-10-14).
+//   systemPrompt.append → a persona appended NEXT TO the Claude Code preset,
+//     never replacing it (claude-code-acp maps a bare string to a full replace).
+// Returns null when neither applies, so a plain agent sees the legacy shape.
+export function acpCreateMeta(spawnSpec) {
+  const meta = {};
+  if (spawnSpec?.model) meta.claudeCode = { options: { model: spawnSpec.model } };
+  const append = typeof spawnSpec?.acpSystemPrompt === "string" ? spawnSpec.acpSystemPrompt.trim() : "";
+  if (append) meta.systemPrompt = { append };
+  return Object.keys(meta).length ? meta : null;
+}
+
+export class AcpHarnessAdapter {
+  #proc = null;
+  #rl = null;
+  #rlErr = null;
+  #pending = new Map(); // request id → {resolve, reject}
+  #nextId = 1;
+  #sessions = new Map(); // our sessionId (context) → { acpSessionId, model }
+  #activeTurns = 0;
+  #budgetKilled = false;
+  #loadSession = true; // whether the agent advertised session/resume support
+  #exited = null; // { code, signal } once the process ends
+  // Permission policy injected by the manager (acp-permission-policy). When
+  // null, the adapter falls back to the legacy global env check.
+  #permissionPolicy = null;
+  // Policy context for permission decisions (publicFacing, mcpTools, etc.)
+  #policyCtx = null;
+  // Whether any session/request_permission was received this session
+  #permissionRequestSeen = false;
+
+  constructor({ key, spawnSpec, log = console, onExit = null, permissionPolicy = null, policyContext = null }) {
+    this.name = "acp";
+    this.key = key;
+    this.spawnSpec = spawnSpec; // { command, args, cwd, env, provider, model, acpMcpServers? }
+    this.log = log;
+    this.onExit = onExit;
+    this.#permissionPolicy = permissionPolicy;
+    this.#policyCtx = policyContext;
+  }
+
+  capabilities() {
+    // Honest depth: the ACP wire carries model selection, cancellation, and
+    // streaming deltas — and none of dsh's platform depth (no persona parking,
+    // no co-hosting). Callers degrade open on absence, so `false` here is the
+    // explicit "not supported" that structured refusals name.
+    return { liveModel: true, cancel: true, stream: true, perSessionPreset: false, cohost: false, asks: false };
+  }
+
+  get ready() {
+    return this.#proc !== null && this.#exited === null;
+  }
+
+  get activeTurns() {
+    return this.#activeTurns;
+  }
+
+  get budgetKilled() {
+    return this.#budgetKilled;
+  }
+
+  pid() {
+    return this.#proc?.pid ?? null;
+  }
+
+  // ACP is one-session-per-context: our context id IS the session key. The
+  // wire-session namespace is a dsh concern and never appears here (a member
+  // key passed by a co-hosting caller is ignored — cohost: false).
+  isActive(sessionId) {
+    return this.#activeTurns > 0 && this.#sessions.has(sessionId);
+  }
+
+  agentActiveTurns() {
+    return this.#activeTurns;
+  }
+
+  async start() {
+    if (this.#proc) return;
+    const { command, args = [], cwd, env } = this.spawnSpec;
+    if (!command) throw new Error("AcpHarnessAdapter requires spawnSpec.command (the runner's harness-command allowlist resolves it)");
+    if (!cwd || !isAbsolute(cwd)) {
+      throw new Error(`AcpHarnessAdapter requires an absolute cwd (got ${JSON.stringify(cwd)})`);
+    }
+    // stderr is OURS to own (tide-turn-convergence 3.1). Inheriting it forwards
+    // every agent-side log line straight into the runner log; claude-code-acp
+    // prints one `Unexpected case: {…"type":"system"…}` per `thinking_tokens` message,
+    // so a single turn can flood thousands of identical lines. Piped + filtered
+    // keeps real errors visible and counts the known-benign class instead.
+    const proc = spawn(command, args, { cwd, env: { ...env }, stdio: ["pipe", "pipe", "pipe"] });
+    this.#proc = proc;
+    this.#rl = createInterface({ input: proc.stdout });
+    this.#rl.on("line", (line) => this.#onLine(line));
+    this.#rlErr = createInterface({ input: proc.stderr });
+    this.#rlErr.on("line", (line) => this.#onStderr(line));
+    proc.once("exit", (code, signal) => {
+      this.#exited = { code, signal };
+      // Fail every parked request: a dead runtime must never hang a turn.
+      for (const [, p] of this.#pending) p.reject(new Error(`ACP agent exited (code ${code}, signal ${signal})`));
+      this.#pending.clear();
+      this.log.warn(`[agent-runner:${this.key}] acp agent exited (code ${code}, signal ${signal})`);
+      try {
+        this.onExit?.();
+      } catch { /* a broken hook must never break the pump */ }
+    });
+    try {
+      const res = await this.#request("initialize", {
+        protocolVersion: 1,
+        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+        // doubao's ACP agent refuses initialize without a non-empty clientInfo.name
+        // (-32602); spec-native agents ignore it, so this is additive.
+        clientInfo: { name: "facet-agent-runner", version: "1.0.0" },
+      }, HANDSHAKE_TIMEOUT_MS);
+      this.#loadSession = res?.agentCapabilities?.loadSession !== false;
+    } catch (e) {
+      // A failed handshake must not leave the process behind (the dsh path's
+      // orphan rule, same reasoning: an unowned 100MB+ runtime).
+      await this.stop().catch(() => {});
+      throw new Error(`ACP initialize failed: ${e?.message || e}`);
+    }
+  }
+
+  #onLine(line) {
+    let msg;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      return; // non-JSON noise on stdout is not ours to interpret
+    }
+    if (msg.id !== undefined && this.#pending.has(msg.id)) {
+      const p = this.#pending.get(msg.id);
+      this.#pending.delete(msg.id);
+      if (msg.error) {
+        p.reject(Object.assign(new Error(`ACP ${msg.error.message || "error"}`), { code: msg.error.code, data: msg.error.data }));
+      } else {
+        p.resolve(msg.result);
+      }
+      return;
+    }
+    if (msg.method === "session/update") return this.#onUpdate(msg.params);
+    // ── Inbound REQUESTS from the agent (has both `method` and `id`) ─────────
+    // Until 2026-11-12 these were silently dropped, which made every ACP tool
+    // call hang forever: claude-code-acp runs with permissionMode "default", so
+    // its canUseTool() issues `session/request_permission` to the CLIENT and
+    // blocks on the verdict. Nobody answered ⇒ no verdict ⇒ the tool never ran
+    // (observed: a turn that asks the agent to call request_input returned no
+    // response at all for 200+s, with zero rows created on the platform side).
+    // Not a card-specific bug: it applies to Bash/Read/Edit and every MCP tool
+    // alike, so ACP agents could not use ANY tool.
+    if (msg.method !== undefined && msg.id !== undefined) return this.#answerAgentRequest(msg);
+  }
+
+  // Answer one inbound agent → client request. Unknown methods get a real
+  // JSON-RPC error so the harness degrades instead of waiting out its own
+  // timeout.
+  #answerAgentRequest(msg) {
+    const reply = (result, error) => {
+      const body = error
+        ? { jsonrpc: "2.0", id: msg.id, error }
+        : { jsonrpc: "2.0", id: msg.id, result };
+      try {
+        this.#proc?.stdin.write(JSON.stringify(body) + "\n");
+      } catch { /* child gone — its exit path settles the turn */ }
+    };
+    if (msg.method === "session/request_permission") {
+      const options = Array.isArray(msg.params?.options) ? msg.params.options : [];
+      this.#permissionRequestSeen = true;
+      const toolCall = msg.params?.toolCall ?? {};
+      // claude-code-acp 0.16.2 sends only { toolCallId, rawInput, title } here —
+      // no `name`, no `kind` (verified on runner sha-1f90c40: a public-facing
+      // `printf hi` arrived as title "`printf hi`" and the policy, which keys on
+      // name/kind, answered allow_always). Recover the structured identity from
+      // the `session/update` tool_call we already saw for this id, then from the
+      // title format. Without this the gate is present but can never fire.
+      const remembered = toolCall.toolCallId ? this.#toolMeta.get(toolCall.toolCallId) : null;
+      const req = normalizePermissionRequest(
+        { name: toolCall.name, kind: toolCall.kind, title: toolCall.title },
+        remembered ?? null,
+      );
+      // Policy-driven decision: agent's own strategy, not a global env switch.
+      // When no policy is injected, fall back to the legacy behavior.
+      let verdict;
+      if (this.#permissionPolicy) {
+        verdict = this.#permissionPolicy.decide(req, { publicFacing: this.#policyCtx?.publicFacing, mcpTools: this.#policyCtx?.mcpTools, legacyMode: this.#policyCtx?.legacyMode, deniedTools: this.#policyCtx?.deniedTools });
+      } else {
+        const allow = String(process.env.AGENT_RUNNER_ACP_PERMISSION ?? "allow").toLowerCase() !== "deny";
+        verdict = { allow, reason: allow ? null : "legacy-env:deny" };
+      }
+      if (verdict.allow) {
+        const pick = options.find((o) => String(o?.kind || "").startsWith("allow"));
+        if (pick) {
+          this.log.log?.(`[agent-runner:${this.key}] ACP permission allow: ${pick.optionId} (${toolCall.title ?? "tool"})`);
+          return reply({ outcome: { outcome: "selected", optionId: pick.optionId } });
+        }
+      }
+      this.log.log?.(`[agent-runner:${this.key}] ACP permission deny: ${toolCall.title ?? "tool"} (${verdict.reason ?? "policy"} )`);
+      return reply({ outcome: { outcome: "cancelled" } });
+    }
+    reply(null, { code: -32601, message: `"Method not found": ${msg.method}` });
+  }
+
+
+  // Streaming deltas ride here; the per-turn collector (registered in turn())
+  // consumes them. Unknown update kinds are ignored — the wire is additive by
+  // design (compaction/plan/mode updates exist and are not this adapter's).
+  #onUpdate(params) {
+    const sessionId = params?.sessionId;
+    const update = params?.update;
+    // Remember tool-call identity: the ACP permission request for the same
+    // toolCallId often omits name/kind, but the tool_call notification carries
+    // them (kind: execute / read / edit / search).
+    if (update && (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update")) {
+      const id = update.toolCallId;
+      if (id) {
+        this.#toolMeta.set(id, {
+          name: update.name ?? this.#toolMeta.get(id)?.name ?? null,
+          kind: update.kind ?? this.#toolMeta.get(id)?.kind ?? null,
+          title: update.title ?? this.#toolMeta.get(id)?.title ?? null,
+        });
+        if (this.#toolMeta.size > 200) {
+          const oldest = this.#toolMeta.keys().next().value;
+          if (oldest !== undefined) this.#toolMeta.delete(oldest);
+        }
+      }
+    }
+    // Unknown kinds are a no-op (see KNOWN_SESSION_UPDATES), never an error.
+    if (update?.sessionUpdate !== undefined && !KNOWN_SESSION_UPDATES.has(update.sessionUpdate)) {
+      const kind = String(update.sessionUpdate);
+      this.#ignoredUpdates.set(kind, (this.#ignoredUpdates.get(kind) ?? 0) + 1);
+      return;
+    }
+    const collector = sessionId ? this.#turnCollectors?.get(sessionId) : null;
+    collector?.(update);
+  }
+
+  // One stderr line from the agent. Known-benign unknown-subtype noise is
+  // counted per kind and announced at most once; everything else is forwarded.
+  #onStderr(line) {
+    const noise = acpStderrNoise(line);
+    if (noise) {
+      const n = (this.#agentNoise.get(noise.kind) ?? 0) + 1;
+      this.#agentNoise.set(noise.kind, n);
+      if (n === 1) {
+        this.log.warn?.(
+          `[agent-runner:${this.key}] agent skipped unsupported stream-json ${noise.kind}; repeats are counted, not printed`,
+        );
+      }
+      return;
+    }
+    this.log.warn?.(`[agent-runner:${this.key}] ${line}`);
+  }
+
+  /** Test/observability: unknown session/update kinds seen, with counts. */
+  ignoredUpdateKinds() {
+    return Object.fromEntries(this.#ignoredUpdates);
+  }
+
+  /** Test/observability: agent-side unknown-subtype noise, with counts. */
+  agentNoiseCounts() {
+    return Object.fromEntries(this.#agentNoise);
+  }
+
+  #toolMeta = new Map(); // toolCallId → { name, kind, title }
+
+  #ignoredUpdates = new Map(); // unknown sessionUpdate kind → count (3.1)
+
+  #agentNoise = new Map(); // system.<subtype> → count (3.1)
+
+  #turnCollectors = new Map(); // acp session id → update collector
+
+  #request(method, params, timeoutMs = 0) {
+    if (this.#exited) return Promise.reject(new Error("ACP agent is not running"));
+    const id = this.#nextId++;
+    return new Promise((resolve, reject) => {
+      let timer = null;
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          this.#pending.delete(id);
+          reject(new Error(`ACP ${method} timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+      }
+      this.#pending.set(id, {
+        resolve: (v) => { clearTimeout(timer); resolve(v); },
+        reject: (e) => { clearTimeout(timer); reject(e); },
+      });
+      try {
+        this.#proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      } catch (e) {
+        this.#pending.delete(id);
+        clearTimeout(timer);
+        reject(e);
+      }
+    });
+  }
+
+  #notify(method, params) {
+    try {
+      this.#proc?.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
+    } catch { /* a dead pipe surfaces on the next request */ }
+  }
+
+  // Platform-owned manifest mapping our context id → the session UUID the
+  // agent issued on `session/new`. Disk-persisted so a post-restart adapter
+  // generation can resume the same agent-side session (claude-code-acp stores
+  // `<uuid>.jsonl` under `~/.claude/projects/<encoded-cwd>/`; only that UUID
+  // resolves). Read/write failures are non-blocking: a missing or unreadable
+  // store just means we start a fresh session, never a failed turn.
+  #sessionStorePath() {
+    if (!this.spawnSpec.cwd) return null;
+    return join(this.spawnSpec.cwd, ".facet-acp-sessions.json");
+  }
+
+  #readSessionStore() {
+    const p = this.#sessionStorePath();
+    if (!p) return {};
+    try {
+      if (!existsSync(p)) return {};
+      const raw = JSON.parse(readFileSync(p, "utf8"));
+      return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+    } catch {
+      return {};
+    }
+  }
+
+  #persistSession(sessionId, acpSessionId) {
+    const p = this.#sessionStorePath();
+    if (!p) return;
+    try {
+      const store = this.#readSessionStore();
+      store[sessionId] = acpSessionId;
+      mkdirSync(dirname(p), { recursive: true });
+      writeFileSync(p, JSON.stringify(store));
+    } catch (err) {
+      this.log.warn?.(`[acp] persist session id failed (non-blocking): ${err?.message || err}`);
+    }
+  }
+
+  // Ensure (create or resume) the ACP session for one context id. `cwd` lets
+  // one task pin its own worktree without spawning another agent process
+  // (tide-v2 ACPTaskRunner): a session created under another cwd is never
+  // silently reused (SESSION_CWD_MISMATCH), and resume is only attempted for
+  // the spawn cwd whose session store we own.
+  async #ensureSession(sessionId, cwdOverride = null) {
+    const existing = this.#sessions.get(sessionId);
+    if (existing) {
+      if (cwdOverride && existing.cwd !== cwdOverride) {
+        throw new Error(`SESSION_CWD_MISMATCH: ${sessionId} is ${existing.cwd}, asked ${cwdOverride}`);
+      }
+      return existing;
+    }
+    const cwd = cwdOverride ?? this.spawnSpec.cwd;
+    const ownedCwd = cwd === this.spawnSpec.cwd;
+    const mcpServers = Array.isArray(this.spawnSpec.acpMcpServers) ? this.spawnSpec.acpMcpServers : [];
+    // Resume only with a UUID the agent actually issued and we persisted.
+    // Synthesizing a `ctx-<context>` id matches no agent-side session file and
+    // the real agent rejects it; without a persisted id we go straight to new
+    // rather than fire a doomed resume round-trip.
+    const persistedId = ownedCwd ? (this.#readSessionStore()[sessionId] ?? null) : null;
+    if (this.#loadSession && persistedId) {
+      try {
+        // resume with mcpServers (resend-mcp-servers-on-acp-resume): the
+        // protocol allows mcpServers on resume (zResumeSessionRequest has
+        // mcpServers?), so the resumed session gets the CURRENT generation's
+        // MCP rows, not the stale ones from the previous process.
+        await this.#request("session/resume", { sessionId: persistedId, cwd, mcpServers });
+        const rec = { acpSessionId: persistedId, model: null, mcpServersSnapshot: mcpServers, cwd };
+        this.#sessions.set(sessionId, rec);
+        return rec;
+      } catch (err) {
+        this.log.warn?.(`[acp] resume ${persistedId} failed, falling back to new: ${err?.message || err}`);
+      }
+    }
+    // mcpServers is an ARRAY on the ACP wire (schema.json: items → McpServer;
+    // SDK 0.14+). The dsh-era object-map shape came from contract ⑬'s dsh ACP
+    // profile, whose value form is its own — the fake agent tolerated both,
+    // the real claude-code-acp zod schema rejected the map. The items are the
+    // http branch (type:"http", name, url, headers-as-entry-array) built by
+    // compose-acp.js's acpMcpServers from the deployment's registry MCP
+    // references; the spawn spec carries them so every session created for
+    // this agent mounts the same servers.
+    // The model rides _meta.claudeCode.options.model — claude-code-acp spreads
+    // that into its Claude Agent SDK options, and WITHOUT it the SDK boots on
+    // its built-in default (claude-sonnet-4-5), which a gateway-backed account
+    // cannot resolve (live E2E finding, 2026-10-14). set_config_option stays
+    // for agents that support live model config, but the boot model must be
+    // right for the ones that do not.
+    const createMeta = acpCreateMeta(this.spawnSpec);
+    const createParams = {
+      cwd,
+      mcpServers: Array.isArray(this.spawnSpec.acpMcpServers) ? this.spawnSpec.acpMcpServers : [],
+      ...(createMeta ? { _meta: createMeta } : {}),
+    };
+    const res = await this.#request("session/new", createParams);
+    const syntheticFallback = `ctx-${String(sessionId).replace(/[^A-Za-z0-9._-]+/g, "-")}`;
+    const acpSessionId = res?.sessionId ?? syntheticFallback;
+    // Persist only the agent-issued UUID; never round-trip a synthetic id back
+    // through resume. Foreign-cwd sessions are per-task and not persisted.
+    if (res?.sessionId && ownedCwd) this.#persistSession(sessionId, res.sessionId);
+    const rec = { acpSessionId, model: null, mcpServersSnapshot: mcpServers, cwd };
+    this.#sessions.set(sessionId, rec);
+    return rec;
+  }
+
+  // Model selection maps to the ACP config option. `provider` rides inside the
+  // JSON value because the wire's shape is [provider, model] (contract ⑬'s
+  // empirically-pinned shape for the dsh ACP profile; the fake agent asserts
+  // the same parse). Providers whose ACP agent ignores model config simply
+  // keep their default — the call succeeding is the agent's contract.
+  async setModel(sessionId, provider, model) {
+    const rec = await this.#ensureSession(sessionId);
+    await this.#request("session/set_config_option", {
+      sessionId: rec.acpSessionId,
+      configId: "model",
+      value: JSON.stringify([provider, model]),
+    });
+    rec.model = [provider, model];
+    return rec;
+  }
+
+  async turn(sessionId, text, { onDelta, onEvent, cwd = null } = {}) {
+    if (!this.ready) throw new Error("ACP agent is not running");
+    // Counted from the top: the contract says an in-flight turn (session
+    // setup included) is visible on activeTurns the moment turn() is called —
+    // the manager's in-flight lane discipline reads it synchronously.
+    this.#activeTurns += 1;
+    try {
+      const rec = await this.#ensureSession(sessionId, cwd);
+      // Apply the spawn-time model once per session (the descriptor's effective
+      // model; a live switch goes through request("session/set_config_option")).
+      let modelFromDeclaration = null;
+      if (!rec.model && this.spawnSpec.provider && this.spawnSpec.model) {
+        try {
+          await this.setModel(sessionId, this.spawnSpec.provider, this.spawnSpec.model);
+          modelFromDeclaration = { model: this.spawnSpec.model, fromDeclaration: true };
+        } catch (e) {
+          this.log.warn(`[agent-runner:${this.key}] ACP model selection unavailable (${e?.message || e}); running on the agent default`);
+          modelFromDeclaration = { model: null, fromDeclaration: false, reason: e?.message || String(e) };
+        }
+      }
+      let text_acc = "";
+      let contextWindow = null;
+      let cost = null;
+      // Billing usage harvested from the update stream (F4): some ACP bridges
+      // omit `usage` from the `session/prompt` response and instead carry it on
+      // each message chunk's `_meta.usage`. Last non-null wins; res.usage, when
+      // present, still takes precedence after the turn settles.
+      let streamUsage = null;
+      // Turn-local toolCallId→tool-name map for the memory onEvent lane
+      // (P0 D2): result updates carry no tool name, so it is recalled from
+      // the matching tool_call update.
+      const toolNames = new Map();
+      this.#turnCollectors.set(rec.acpSessionId, (update) => {
+        if (update?.sessionUpdate === "agent_message_chunk") {
+          const piece = typeof update?.content?.text === "string" ? update.content.text : "";
+          if (piece) {
+            text_acc += piece;
+            onDelta?.(piece);
+          }
+          const chunkUsage = update?._meta?.usage ?? update?.usage;
+          if (chunkUsage && typeof chunkUsage === "object") streamUsage = chunkUsage;
+        } else if (update?.sessionUpdate === "usage_update") {
+          // usage_update is a CONTEXT WINDOW, not billing tokens. Keep them
+          // separate (meter-acp-turns-truthfully 1.1): collect {used,size,cost?}
+          // separately, never overwrite_usage.
+          if (update.used != null || update.size != null) {
+            contextWindow = { used: update.used ?? null, size: update.size ?? null };
+          }
+          if (update.cost != null) {
+            cost = update.cost;
+          }
+        } else {
+          // Memory onEvent lane: tool lifecycle updates ride the same
+          // collector as the text lane; observation never becomes a turn
+          // failure, so the callback is guarded end to end.
+          const toolEv = acpToolEvent(update, toolNames);
+          if (toolEv) {
+            try { onEvent?.(toolEv); } catch { /* observation never load-bearing */ }
+          }
+        }
+      });
+      let stopReason = null;
+      let resUsage = null;
+      try {
+        const res = await this.#request("session/prompt", {
+          sessionId: rec.acpSessionId,
+          prompt: [{ type: "text", text }],
+        });
+        stopReason = res?.stopReason ?? null;
+        // Billing tokens (meter-acp-turns-truthfully 1.2 / F4): prefer the
+        // session/prompt response `usage` (totalTokens/inputTokens/outputTokens);
+        // fall back to the last chunk `_meta.usage` harvested from the update
+        // stream. usage_update (context window) is never used here.
+        resUsage = res?.usage ?? streamUsage ?? null;
+      } finally {
+        this.#turnCollectors.delete(rec.acpSessionId);
+      }
+      // Attach billing usage (res.usage) and context window (usage_update)
+      // as separate fields — never conflate them.
+      const billingUsage = resUsage ?? null;
+      // Cancellation maps to the dsh budget family: the manager's budget path
+      // settles the structured error; the adapter only reports what happened.
+      if (stopReason === "cancelled") {
+        return { text: text_acc, stopReason, usage: billingUsage, contextWindow, cost, model: modelFromDeclaration, cancelled: true };
+      }
+      // Empty-turn recognition (same discipline as the dsh path): a turn that
+      // produced no assistant text is the silent shape of failure — settle with
+      // the -32005 family so metering/billing waive it identically.
+      if (!text_acc.trim()) {
+        throw Object.assign(
+          new Error("turn ended without any assistant output (model unavailable or refused)"),
+          { code: -32005 },
+        );
+      }
+      // Observability: if no permission request was received and a policy is
+      // installed, flag "toolPolicy not enforced" so the reader knows the
+      // policy didn't fire (the agent binary never asked).
+      // stopReason is the turn's own account of how it ended (`end_turn` is
+      // NOT a claim that work was delivered — see tide-turn-convergence 1.1):
+      // the convergence check needs it verbatim, so it rides the result.
+      const result = { text: text_acc, stopReason, usage: billingUsage, contextWindow, cost, model: modelFromDeclaration };
+      if (this.#permissionPolicy && !this.#permissionRequestSeen) {
+        result.toolPolicy = { enforced: false, reason: "no permission request received from agent" };
+      } else if (this.#permissionPolicy) {
+        result.toolPolicy = { enforced: true };
+      }
+      return result;
+    } finally {
+      this.#activeTurns -= 1;
+    }
+  }
+
+  // Per-task teardown (tide-v2 ACPTaskRunner): close the agent-side session
+  // best-effort, drop the in-memory record and the persisted context id. The
+  // caller must drain its own op queue first; this method only owns adapter
+  // state, never ordering.
+  async releaseSession(sessionId) {
+    const rec = this.#sessions.get(sessionId);
+    if (!rec) return { ok: false, reason: "session_not_found", sessionId };
+    this.#notify("session/cancel", { sessionId: rec.acpSessionId });
+    this.#sessions.delete(sessionId);
+    this.#turnCollectors.delete(rec.acpSessionId);
+    this.#forgetSession(sessionId);
+    return { ok: true, sessionId, acpSessionId: rec.acpSessionId };
+  }
+
+  #forgetSession(sessionId) {
+    const p = this.#sessionStorePath();
+    if (!p) return;
+    try {
+      if (!existsSync(p)) return;
+      const store = this.#readSessionStore();
+      if (store[sessionId] === undefined) return;
+      delete store[sessionId];
+      writeFileSync(p, JSON.stringify(store));
+    } catch (err) {
+      this.log.warn?.(`[acp] forget session id failed (non-blocking): ${err?.message || err}`);
+    }
+  }
+
+  /** Test/observability: context ids currently held by this adapter. */
+  listSessions() {
+    return [...this.#sessions.keys()];
+  }
+
+  // The deep-control lane: the ACP wire's own control surface, addressed by
+  // the platform bridge's method names where they map (model/set,
+  // session/cancel). Anything else is explicitly unsupported — never a
+  // silent no-op (the contract suite asserts this).
+  async request(method, params) {
+    if (method === "model/set") {
+      const sessionId = params?.sessionId;
+      if (!sessionId || !params?.provider || !params?.model) throw new Error("model/set requires sessionId, provider and model");
+      await this.setModel(sessionId, params.provider, params.model);
+      return { ok: true, applied: true };
+    }
+    if (method === "session/cancel") {
+      const sessionId = params?.sessionId;
+      const rec = sessionId ? this.#sessions.get(sessionId) : null;
+      if (rec) this.#notify("session/cancel", { sessionId: rec.acpSessionId });
+      return { ok: true };
+    }
+    throw unsupportedCapability(this.name, method);
+  }
+
+  async stop() {
+    const proc = this.#proc;
+    this.#proc = null;
+    this.#rl?.close();
+    this.#rl = null;
+    this.#rlErr?.close();
+    this.#rlErr = null;
+    if (!proc || this.#exited) return;
+    // The stderr reader is gone; keep draining the pipe so a dying child
+    // cannot block on a full stderr buffer before its SIGTERM lands.
+    proc.stderr?.resume?.();
+    try {
+      proc.stdin.end();
+    } catch { /* already closed */ }
+    await new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        try {
+          proc.kill("SIGTERM");
+        } catch { /* gone */ }
+        setTimeout(() => {
+          try {
+            proc.kill("SIGKILL");
+          } catch { /* gone */ }
+          resolve();
+        }, STOP_GRACE_MS).unref?.();
+      }, STOP_GRACE_MS);
+      timer.unref?.();
+      proc.once("exit", () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  }
+}
