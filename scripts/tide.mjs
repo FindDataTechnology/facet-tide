@@ -14,6 +14,7 @@
 //   tide dispatch --changes a,b --repo <r> --cwd <w>
 //                                    [--runner facet|acp] [--facet-harness dsh|acp]
 //                                    [--harness doubao|claude] [--model <m>]
+//                                    [--pack <ref> [--agent <id>]]
 //                                    (delegates to tide-run-backlog on the SAME db)
 //   tide ask <taskId> "text" [--harness dsh|acp] [--model <m>]
 //                                                #  (facet chat --resume <its sessionId>)
@@ -53,6 +54,8 @@ export function usageText() {
     "  show <taskId>                  单个任务 + 事件轨迹",
     "  events <taskId>                原始 task_events",
     "  dispatch --changes a,b --repo <r> --cwd <w> [--runner facet|acp]",
+    "           [--harness doubao|claude] [--model <m>] [--pack <ref> [--agent <id>]]",
+    "           [--fleet <lane>]  # 不同 lane 可并行；同名 lane 同时只一支 open 波次",
     "                                 派发一个 backlog（同一个 db）",
     "  ask <taskId> \"text\"            对跑过/跑完的 worker 续问（facet chat --resume）",
     "  help                           本用法",
@@ -225,11 +228,12 @@ async function main(argv) {
     const changes = flagValue(argv, "changes");
     if (!changes) { console.error("tide dispatch 需要 --changes a,b,c --repo <r> --cwd <w>"); return 2; }
     const args = ["scripts/tide-run-backlog.mjs", "--changes", changes, "--repo", path.resolve(flagValue(argv, "repo", REPO)), "--cwd", path.resolve(flagValue(argv, "cwd", REPO)), "--db", dbPathOf(argv)];
-    for (const k of ["runner", "facet-harness", "harness", "model", "limit", "turn-deadline-ms"]) {
+    for (const k of ["runner", "facet-harness", "harness", "model", "limit", "turn-deadline-ms", "pack", "agent", "fleet"]) {
       const v = flagValue(argv, k);
       if (v !== null) args.push(`--${k}`, v);
     }
     if (hasFlag(argv, "dry-run")) args.push("--dry-run");
+    if (hasFlag(argv, "allow-in-flight")) args.push("--allow-in-flight");
     execFileSync(process.execPath, args, { cwd: REPO, stdio: "inherit" });
     return 0;
   }

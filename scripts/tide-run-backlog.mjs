@@ -30,6 +30,8 @@
 //   --model     model passed through to `facet chat`
 //   --limit     max tasks dispatched per pass (default session-budget maxChildren)
 //   --db        wave-ledger db path (default a temp file — a backlog run is one wave)
+//   --fleet     fleet lane (default tide-backlog); one open wave per fleet, so
+//               distinct --fleet names run in PARALLEL
 //   --dry-run   build the wave + report the plan, dispatch nothing
 //
 // FACET_BIN (default `facet`) selects the facet entry the runner shells out to,
@@ -43,6 +45,8 @@ import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { classifyOpenTasks } from "./tide-task-classify.mjs";
+import { assertRepoDispatchable } from "./tide-repo-inflight.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -105,7 +109,7 @@ const dbPath = arg("db", DEFAULT_DB);
 try { mkdirSync(path.dirname(dbPath), { recursive: true }); } catch {}
 
 const {
-  configureWaveLedgerDb, createWave, offerTask, listTaskOffers, getTask,
+  configureWaveLedgerDb, createWave, closeWave, deleteTask, offerTask, getTask,
 } = await import("../lib/wave-ledger.js");
 const { buildTideTaskCard } = await import("../server/tide-task-card.js");
 const { registerTideCard, dispatchOffered } = await import("../server/tide-dispatch.js");
@@ -117,13 +121,16 @@ const { localAcpSpawnSpec } = await import("../server/acp-local-harnesses.js");
 const { facetChatArgs } = await import("./tide.mjs");
 
 configureWaveLedgerDb(dbPath);
-const wave = createWave({ customId: `backlog-${Date.now()}`, fleetId: "tide-backlog", capacity: Number(arg("limit", "4")) });
+// One open wave per fleet is the concurrency guard — but DIFFERENT fleets may
+// run in parallel (the user's "三个可以并行啊"). Default fleet keeps the old
+// single-backlog behavior; --fleet <name> opens a parallel lane.
+const wave = createWave({ customId: `backlog-${Date.now()}`, fleetId: arg("fleet", "tide-backlog"), capacity: Number(arg("limit", "4")) });
 
 // The prompt a worker gets for one change: enough to read the spec and do the
 // work, with the standing discipline (no build, CI is the judge, own files only)
 // stated once, here, so every backlog task carries it identically.
-function promptFor(change, openspecRoot) {
-  return [
+function promptFor(change, openspecRoot, { envGated = [] } = {}) {
+  const lines = [
     `Implement OpenSpec change \`${change}\` in this working tree.`,
     `Read ${openspecRoot}/changes/${change}/{proposal,design,tasks,specs} first.`,
     ``,
@@ -133,7 +140,16 @@ function promptFor(change, openspecRoot) {
     `- Write only files the change names; extract pure logic into testable fns with node --test.`,
     `- Tick the change's tasks.md checkboxes you actually finish.`,
     `- When done, report the files you changed and the test output.`,
-  ].join("\n");
+  ];
+  if (envGated.length > 0) {
+    lines.push(
+      ``,
+      `Environment-gated tasks (need a real device / GitHub CI / a separate repo / real events — you CANNOT verify these here):`,
+      ...envGated.map((t) => `  · ${t.id} ${t.text}`),
+      `Do the CODE tasks. For the environment-gated ones above: do NOT fake-tick them; leave them unchecked and report them as BLOCKED (needs-environment) in your summary — that is the honest outcome, not a failure.`,
+    );
+  }
+  return lines.join("\n");
 }
 
 const openspecRoot = existsSync(path.join(repoRoot, "openspec")) ? "openspec" : "openspec";
@@ -189,11 +205,24 @@ for (const change of changeList) {
   const hasSpec = existsSync(changeDir);
   const derivedScope = hasSpec ? whitelistFor(changeDir) : []; // reference only (logged)
   if (hasSpec && derivedScope.length > 1) console.log(`[tide-run-backlog] ${change}: 声明改面 ${derivedScope.length - 1} 个路径（参考；gate 不窄判）`);
+  // Classify open tasks: machine-codeable vs environment-gated (real device / CI
+  // / separate repo / real events). Env-gated tasks are NOT the worker's to
+  // verify — they go into the prompt as "don't fake-tick, report BLOCKED", so a
+  // finished-code card isn't failed by a tail nobody here can run.
+  const tasksMd = hasSpec ? (() => { try { return readFileSync(path.join(changeDir, "tasks.md"), "utf8"); } catch { return ""; } })() : "";
+  const cls = classifyOpenTasks(tasksMd);
+  if (cls.envGated.length > 0) {
+    console.log(`[tide-run-backlog] ${change}: ${cls.codeable.length} codeable / ${cls.envGated.length} environment-gated（后者交真机轮，不混入 worker 判据）`);
+  }
+  if (cls.codeable.length === 0 && cls.envGated.length > 0) {
+    console.log(`[tide-run-backlog] ${change}: 跳过——只剩环境门 task，无代码可派`);
+    continue;
+  }
   const taskId = `bl-${change}`;
   const card = buildTideTaskCard({
     taskId,
     title: change,
-    prompt: promptFor(change, openspecRoot),
+    prompt: promptFor(change, openspecRoot, { envGated: cls.envGated }),
     waveId: wave.waveId,
     changeId: change,
     repo: repoRoot,
@@ -212,19 +241,55 @@ for (const change of changeList) {
     deliverable: "required",
     deadlineSeconds: 1800,
   });
-  registerTideCard(card); // writes the ledger task (via the card→task bridge)
-  offerTask(taskId);
-  built.push({ change, taskId, hasSpec });
+  // Dry runs and guard refusals must not touch the ledger at all: task ids are
+  // deterministic (`bl-<change>`), so a registered-then-abandoned row blocks
+  // every later dispatch of that change (TASK_DUPLICATE — hit for real
+  // 2026-12-10). Registration happens only once the run is committed to
+  // dispatching, below.
+  built.push({ change, taskId, card, hasSpec });
 }
-
 const plan = built.map((b) => `  · ${b.change}${b.hasSpec ? "" : "  (⚠ change dir missing)"}`).join("\n");
 console.log(`[tide-run-backlog] wave=${wave.waveId} db=${dbPath}`);
 console.log(`[tide-run-backlog] repo=${repoRoot} cwd=${runCwd} branch=${branch} base=${baseSha.slice(0, 9)} harness=${resolvedHarnessName}`);
 console.log(`[tide-run-backlog] backlog (${built.length}):\n${plan}`);
 
 if (dryRun) {
-  console.log(`[tide-run-backlog] --dry-run: ${listTaskOffers(wave.waveId).length} offer(s) ready, nothing dispatched.`);
+  closeWave(wave.waveId); // no dispatch → no open wave left behind
+  console.log(`[tide-run-backlog] --dry-run: ${built.length} change(s) planned, nothing dispatched.`);
   process.exit(0);
+}
+
+// In-flight guard: refuse to dispatch a worker into a tree another session is
+// mid-editing (dirty tree / very recent commit / unexpected branch) — the real
+// collision this run hit. Override with --allow-in-flight.
+if (!has("allow-in-flight")) {
+  const expectBranch = arg("expect-branch", null);
+  try {
+    assertRepoDispatchable(repoRoot, { expectBranch });
+    if (runCwd !== repoRoot) assertRepoDispatchable(runCwd, { expectBranch });
+  } catch (e) {
+    closeWave(wave.waveId); // refused run leaves no open wave behind
+    console.error(`[tide-run-backlog] ${e.message}`);
+    process.exit(3);
+  }
+}
+
+// Committed to dispatch: now write the ledger. A leftover row under the same
+// deterministic id (crashed pre-dispatch, or an earlier wave that never
+// settled) is reclaimed — but only when nothing is actively claiming it.
+for (const b of built) {
+  const existing = getTask(b.taskId);
+  if (existing) {
+    const del = deleteTask(b.taskId);
+    if (!del.ok) {
+      closeWave(wave.waveId);
+      console.error(`[tide-run-backlog] ${b.change}: 旧任务 ${b.taskId} 正被 ${del.code} 占用，拒绝重派——先 settle 或换 --changes`);
+      process.exit(3);
+    }
+    console.log(`[tide-run-backlog] ${b.change}: 回收旧任务行 ${b.taskId}（wave=${existing.waveId}, status=${existing.status}）`);
+  }
+  registerTideCard(b.card); // writes the ledger task (via the card→task bridge)
+  offerTask(b.taskId);
 }
 
 // ── Runner: facet-backed (default) or raw ACP ───────────────────────────────
