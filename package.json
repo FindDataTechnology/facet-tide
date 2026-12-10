@@ -1,6 +1,6 @@
 {
   "name": "@finddatatechnology/facet-tide",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Spec-driven coding orchestration on facet — turn OpenSpec changes into gated, agent-executed waves.",
   "type": "module",
   "bin": {
